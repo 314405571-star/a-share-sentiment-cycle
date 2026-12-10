@@ -33,6 +33,48 @@ HIGH_FACE_BURST_WINDOW = 20
 SKY_FLOOR_UP = 0.09
 SKY_FLOOR_DOWN = -0.09
 
+# The constants above are the 10% main-board values. A single 9.5% threshold
+# mislabels the other boards, which is the #1 improvement the author lists:
+# a ChiNext/STAR stock up 9.5% is an ordinary strong day, not a limit-up.
+# (Main-board ST shares used to seal at 5%, but since 2026-07-06 their
+# limit is 10%, same as ordinary main-board shares — no ST branch.)
+# Thresholds below are therefore derived per bar from board_limit() instead
+# of comparing against the constants directly.
+LIMIT_TOLERANCE = 0.005       # tick rounding below the nominal limit
+SKY_FLOOR_TOLERANCE = 0.01    # same, for the 天地板 high/close pair
+
+
+def board_limit(bar: "Bar") -> float:
+    """Daily price-limit fraction for this stock's board.
+
+    ChiNext (300xxx/301xxx) and STAR (688xxx): 20%. Beijing Stock Exchange
+    (bj. prefix, 43xxxx/92xxxx): 30%. ST shares take their board's limit
+    everywhere (main-board ST widened 5% -> 10% on 2026-07-06).
+    Anything unrecognised (synthetic codes in tests/demo) defaults to 10%.
+    """
+    code = (bar.code or "").strip().lower()
+    digits = code.split(".", 1)[-1] if "." in code else code
+    digits = "".join(ch for ch in digits if ch.isdigit())
+    if code.startswith("bj.") or (digits[:1] in ("4", "8", "9") and "." not in code):
+        return 0.30
+    if digits.startswith(("300", "301", "688")):
+        return 0.20
+    return 0.10
+
+
+def is_new_listing(bar: "Bar") -> bool:
+    """True for a stock in its listing window (name prefixed N or C).
+
+    N marks listing day 1; C marks a registration-system stock (ChiNext /
+    STAR / Beijing) inside its first five trading days, when there is no
+    daily price limit at all. A main-board N-day has a special 44% first-day
+    cap, not a normal 涨停, so it is excluded from limit classification
+    too: a first-day seal must not start a 连板 streak. Detection needs
+    Bar.name populated (the live scanner fills it from baostock; synthetic
+    demo bars carry no name, so they are unaffected).
+    """
+    return (bar.name or "").strip()[:1].lower() in ("n", "c")
+
 # 10.95 / 10 - 1 == 0.094999... in binary floating point; an exact-limit close
 # would otherwise fail the comparison. Real limit prices sit on this boundary
 # all the time, so compare with a tolerance.
@@ -137,9 +179,11 @@ def is_limit_up(bar: Bar) -> bool:
     open == high == close and almost no turnover is usually a suspended or
     illiquid name, not a real sealed board.
     """
+    if is_new_listing(bar):
+        return False
     if bar.preclose <= 0:
         return False
-    if bar.change() < LIMIT_UP_MIN - EPS:
+    if bar.change() < board_limit(bar) - LIMIT_TOLERANCE - EPS:
         return False
     sealed = bar.open == bar.high == bar.close
     if sealed and bar.turnover < ONE_WORD_MAX_TURNOVER:
@@ -148,16 +192,20 @@ def is_limit_up(bar: Bar) -> bool:
 
 
 def is_limit_down(bar: Bar) -> bool:
+    if is_new_listing(bar):
+        return False
     if bar.preclose <= 0:
         return False
-    return bar.change() <= LIMIT_DOWN_MAX + EPS
+    return bar.change() <= -(board_limit(bar) - LIMIT_TOLERANCE) + EPS
 
 
 def is_break_up(bar: Bar) -> bool:
     """Touched the limit but failed to close there."""
+    if is_new_listing(bar):
+        return False
     if bar.preclose <= 0:
         return False
-    return bar.high_change() >= BREAK_WICK_MIN - EPS and bar.close < bar.high
+    return bar.high_change() >= board_limit(bar) - LIMIT_TOLERANCE - EPS and bar.close < bar.high
 
 
 def count_consecutive_boards(bars: Sequence[Bar]) -> int:
@@ -204,9 +252,12 @@ def is_high_face(bar: Bar, burst_20d: int) -> bool:
 
 def is_sky_floor(bar: Bar, burst_20d: int) -> bool:
     """天板 to 地板 within one session, on a stock that was already hot."""
+    if is_new_listing(bar):
+        return False
     if not is_high_face(bar, burst_20d):
         return False
-    return bar.change() <= SKY_FLOOR_DOWN and bar.high_change() >= SKY_FLOOR_UP
+    lim = board_limit(bar) - SKY_FLOOR_TOLERANCE
+    return bar.change() <= -lim and bar.high_change() >= lim
 
 
 def classify(bar: Bar, history: Sequence[Bar] = ()) -> Flags:
