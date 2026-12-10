@@ -14,15 +14,16 @@ from src.indicators import (  # noqa: E402
     is_high_face,
     is_limit_down,
     is_limit_up,
+    is_new_listing,
     is_sky_floor,
 )
 
 
-def bar(pre, close, high=None, low=None, open_=None, turn=5.0, code="A0"):
+def bar(pre, close, high=None, low=None, open_=None, turn=5.0, code="A0", name=""):
     return Bar(code=code, preclose=pre, open=pre if open_ is None else open_,
                high=close if high is None else high,
                low=close if low is None else low, close=close, turnover=turn,
-               industry="Semis")
+               industry="Semis", name=name)
 
 
 def test_limit_up_boundary():
@@ -43,6 +44,70 @@ def test_limit_down():
     assert is_limit_down(bar(10.0, 9.05))
     assert is_limit_down(bar(10.0, 9.00))
     assert not is_limit_down(bar(10.0, 9.20))
+
+
+def test_chinext_twenty_percent_board():
+    # 创业板 300xxx: +9.5% is an ordinary strong day, not a limit-up.
+    assert not is_limit_up(bar(10.0, 10.95, code="sz.300001"))
+    assert not is_limit_up(bar(10.0, 10.95, code="300001"))   # bare code too
+    assert is_limit_up(bar(10.0, 11.96, code="sz.300001"))    # +19.6% seals
+    # STAR 688xxx has the same 20% limit.
+    assert not is_limit_up(bar(10.0, 10.95, code="sh.688001"))
+    assert is_limit_up(bar(10.0, 11.96, code="sh.688001"))
+    # ...and the same for limit-down and break-up: the old 9.5% line must not fire.
+    assert not is_limit_down(bar(10.0, 9.05, code="sz.300001"))
+    assert is_limit_down(bar(10.0, 8.04, code="sz.300001"))
+    assert not is_break_up(bar(10.0, 10.30, high=10.99, code="sz.300001"))
+    assert is_break_up(bar(10.0, 10.30, high=11.96, code="sz.300001"))
+
+
+def test_st_takes_board_limit():
+    # Since 2026-07-06 main-board ST shares limit at 10%, not the old 5%:
+    # +5.1% is an ordinary day, +10% seals.
+    assert not is_limit_up(bar(10.0, 10.51, code="sh.600001", name="*ST测试"))
+    assert is_limit_up(bar(10.0, 11.0, code="sh.600001", name="*ST测试"))
+    assert not is_limit_down(bar(10.0, 9.49, code="sh.600001", name="ST测试"))
+    assert is_limit_down(bar(10.0, 9.0, code="sh.600001", name="ST测试"))
+    # And an ST name on a 20% board keeps the 20% limit.
+    assert not is_limit_up(bar(10.0, 10.95, code="sz.300001", name="*ST测试"))
+
+
+def test_beijing_thirty_percent_board():
+    assert not is_limit_up(bar(10.0, 11.00, code="bj.430001"))  # +10% is not it
+    assert is_limit_up(bar(10.0, 12.96, code="bj.430001"))     # +29.6% seals
+    assert not is_limit_down(bar(10.0, 9.05, code="bj.430001"))
+
+
+def test_new_listing_has_no_limit():
+    # N = listing day 1 (main board): even a +44% first-day cap seal is not
+    # a normal 涨停 and must not start a 连板 streak.
+    assert is_new_listing(bar(10.0, 14.40, code="sh.600001", name="N测试"))
+    assert not is_limit_up(bar(10.0, 14.40, code="sh.600001", name="N测试"))
+    assert not is_break_up(bar(10.0, 13.00, high=14.40, code="sh.600001", name="N测试"))
+    # C = registration-system stock in its first-five-days no-limit window:
+    # a +30% ChiNext print is not a limit-up, break-up or sky-floor.
+    assert is_new_listing(bar(10.0, 13.00, code="sz.300001", name="C测试"))
+    assert not is_limit_up(bar(10.0, 13.00, code="sz.300001", name="C测试"))
+    assert not is_break_up(bar(10.0, 12.00, high=13.00, code="sz.300001", name="C测试"))
+    assert not is_sky_floor(bar(10.0, 8.00, high=13.00, code="sz.300001", name="C测试"),
+                            burst_20d=8)
+    assert not is_limit_down(bar(10.0, 7.00, code="sz.300001", name="C测试"))
+    # classify() agrees: no flags, no board number.
+    sig = classify(bar(10.0, 13.00, code="sz.300001", name="C测试"))
+    assert not sig.limit_up and not sig.break_up and not sig.limit_down
+    assert not sig.sky_floor and sig.board_num == 0
+    # ...and a listing-day bar breaks a streak rather than extending it.
+    hist = [bar(10.0, 11.0), bar(11.0, 12.1)]
+    assert count_consecutive_boards(
+        hist + [bar(12.1, 17.42, code="sh.600001", name="N测试")]) == 0
+    # Ordinary names are untouched by the guard.
+    assert not is_new_listing(bar(10.0, 11.0, code="sh.600001", name="测试"))
+
+
+def test_sky_floor_is_board_aware():
+    # A 10% swing on a ChiNext stock is not a 天地板; a 20% swing is.
+    assert not is_sky_floor(bar(10.0, 9.05, high=10.95, code="sz.300001"), burst_20d=6)
+    assert is_sky_floor(bar(10.0, 8.04, high=11.96, code="sz.300001"), burst_20d=6)
 
 
 def test_break_up_requires_touching_the_limit():
